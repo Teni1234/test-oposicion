@@ -1,12 +1,43 @@
 // ================= CONFIGURACIÓN =================
 const URL_NUBE = "https://script.google.com/macros/s/AKfycbwiQdty6L7BEG7NTlA-etwIlk-Kk0j4oRt49KbLn4QbsHnm2hBZPU4UFe83YLWltB9oTQ/exec";
-const penalizacionPorError = 0.5; 
+const penalizacionPorError = 1 / 3;
+const HISTORIAL_2027 = "tai_2027_historial_v1";
+const SESION_2027 = "tai_2027_test_en_curso";
+const FALLOS_2027 = "tai_2027_fallos";
+function normalizarPregunta(q, tema) {
+  if (!q || typeof q !== "object") return null;
+  const enunciado = q.pregunta ?? q.repregunta;
+  let opciones = q.opciones ?? q.options;
+  if (opciones && !Array.isArray(opciones) && typeof opciones === "object") {
+    const claves = Object.keys(opciones).sort();
+    if (claves.length !== 4 || claves.join("") !== "ABCD") return null;
+    opciones = claves.map(k => opciones[k]);
+  }
+  let correcta = q.correcta ?? q.respuesta_correcta;
+  if (typeof correcta === "string" && /^[A-D]$/i.test(correcta.trim())) correcta = correcta.trim().toUpperCase().charCodeAt(0)-65;
+  if (typeof enunciado !== "string" || !enunciado.trim() || !Array.isArray(opciones) || opciones.length !== 4 || opciones.some(o=>typeof o!=="string"||!o.trim()) || !Number.isInteger(correcta) || correcta<0 || correcta>=opciones.length) return null;
+  const analisis = q.analisis_opciones ?? (q.explicacion && typeof q.explicacion==="object" ? q.explicacion : {});
+  const detalles = Array.from({length:4},(_,i)=>{
+    const letra=String.fromCharCode(65+i);
+    const clave=Object.keys(analisis).find(k=>k.trim().replace(/[.)]$/,"").toUpperCase()===letra);
+    const valor=clave===undefined?null:analisis[clave];
+    return typeof valor==="string"?valor:"";
+  });
+  return {...q,pregunta:enunciado,opciones,correcta,explicacion:typeof q.explicacion==="string"?q.explicacion:detalles[correcta],detallesOpciones:detalles,temaNombre:tema??q.temaNombre??"SIN CLASIFICAR"};
+}
+
+function puntuacion(aciertos,fallos,total){const directa=(3*aciertos-fallos)/3;return {directa,normalizada:total>0?10*directa/total:0};}
+
+function mezclar(lista){const copia=lista.slice();for(let i=copia.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[copia[i],copia[j]]=[copia[j],copia[i]];}return copia;}
+
+function escaparHTML(valor){return String(valor??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+
 
 const temasPorBloque = {
     bloque1: ["tema1","tema2", "tema3","tema4","tema5","tema6","tema7","tema8","tema9"], 
-    bloque2: ["tema1","tema2", "tema3","tema4","tema5","repaso2","simulacro2"],
+    bloque2: ["tema1","tema2", "tema3","tema4","tema5","tema6","repaso2","simulacro2"],
     bloque3: ["tema1","tema2", "tema3","tema4","tema5","tema6","tema7","tema8","tema9"],
-    bloque4: ["tema1","tema2", "tema3","tema4","tema5","tema6","tema7","tema8","tema9","pastillaamarilla","practicopro","varias"]
+    bloque4: ["tema1","tema2", "tema3","tema4","tema5","tema6","tema7","tema8","tema9","tema10","pastillaamarilla","practicopro"]
 };
 
 let preguntas = [];
@@ -56,11 +87,11 @@ function guardarProgresoActual() {
         tiempoRestante: tiempoRestante,
         modoExamen: modoExamen
     };
-    localStorage.setItem("test_en_curso", JSON.stringify(sesion));
+    localStorage.setItem(SESION_2027, JSON.stringify(sesion));
 }
 
 function comprobarTestEnCurso() {
-    const sesionGuardada = localStorage.getItem("test_en_curso");
+    const sesionGuardada = localStorage.getItem(SESION_2027);
     if (sesionGuardada) {
         if (confirm("Tienes un test a medias. ¿Quieres continuar?")) {
             const datos = JSON.parse(sesionGuardada);
@@ -75,7 +106,7 @@ function comprobarTestEnCurso() {
             dibujarNavegador();
             iniciarCronometro();
             cargarPregunta(actual);
-        } else { localStorage.removeItem("test_en_curso"); }
+        } else { localStorage.removeItem(SESION_2027); }
     }
 }
 
@@ -99,10 +130,14 @@ async function cargarTemas() {
     temasPorBloque[bloque].forEach(async (t) => {
         try {
             const response = await fetch(`./data/${bloque}/${t}.json`);
+            if (!response.ok) throw new Error("Archivo no disponible");
             const data = await response.json();
             const badge = document.getElementById(`count-${t}`);
             if (badge) badge.innerText = `${data.length} p.`;
-        } catch (e) {}
+        } catch (e) {
+            const badge = document.getElementById(`count-${t}`);
+            if (badge) badge.innerText = "Pendiente";
+        }
     });
 }
 
@@ -123,20 +158,33 @@ async function iniciar() {
     let bID = bNombre.replace("BLOQUE", "B"); 
     let tNombreUnico = temasElegidos.length > 1 ? "VARIOS" : `${bID}-${temasElegidos[0].toUpperCase()}`;
     
-    infoActual = { bloque: bNombre, tema: tNombreUnico };
-    preguntas = [];
+    const nuevas = [];
+    let omitidas = 0;
+    let sinMaterial = [];
 
     try {
         for (let t of temasElegidos) {
             const res = await fetch(`./data/${b}/${t}.json`);
+            if (res.status === 404 && ((b==="bloque2" && t==="tema6") || (b==="bloque4" && t==="tema10"))) { sinMaterial.push(t); continue; }
+            if (!res.ok) throw new Error(`HTTP ${res.status} en ${t}`);
             const data = await res.json();
-            const dataConDNI = data.map(q => ({...q, temaNombre: `${bID}-${t.toUpperCase()}`}));
-            preguntas = preguntas.concat(dataConDNI);
+            if (!Array.isArray(data)) throw new Error("Banco inválido");
+            if (!data.length) sinMaterial.push(t);
+            for (const q of data) {
+                const normalizada = normalizarPregunta(q, `${bID}-${t.toUpperCase()}`);
+                if (normalizada) nuevas.push(normalizada); else omitidas++;
+            }
         }
 
         // --- 🛡️ FILTRO DE PREGUNTAS BLOQUEADAS ---
         const bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
-        preguntas = preguntas.filter(p => !bloqueadas.includes(p.pregunta));
+        const disponibles = nuevas.filter(p => !bloqueadas.includes(p.pregunta));
+        if (!disponibles.length) return alert("No hay preguntas válidas disponibles en la selección.");
+        if (omitidas || sinMaterial.length) alert(`Registros incompatibles omitidos: ${omitidas}. Temas sin material: ${sinMaterial.join(", ") || "ninguno"}. Los originales se conservan.`);
+        clearInterval(temporizador);
+        clearTimeout(timeoutSalto);
+        infoActual = { bloque: bNombre, tema: tNombreUnico };
+        preguntas = disponibles;
         // ----------------------------------------
 
         prepararYArrancarExamen(parseInt(document.getElementById("numPreguntas").value), document.getElementById("tiempoExamen").value || 30);
@@ -144,7 +192,8 @@ async function iniciar() {
 }
 
 function iniciarTestFallos(temaFiltrado = null) {
-    const guardados = JSON.parse(localStorage.getItem("fallos_pendientes") || "[]");
+    const bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+    const guardados = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]").map(p=>normalizarPregunta(p)).filter(p=>p && !bloqueadas.includes(p.pregunta));
     if (guardados.length === 0) return alert("No hay fallos guardados.");
     volverAlTest();
     document.getElementById("zona-repaso").style.display = "none";
@@ -160,10 +209,13 @@ function iniciarTestFallos(temaFiltrado = null) {
 }
 
 function prepararYArrancarExamen(numLimite, minutos) {
+    clearInterval(temporizador);
+    clearTimeout(timeoutSalto);
+    if (!preguntas.length) return alert("No hay preguntas disponibles.");
     const contPrincipal = document.getElementById("contenedor-pregunta");
     contPrincipal.innerHTML = `<h3 id="pregunta"></h3><div id="opciones"></div>`;
     if (document.getElementById("modoAleatorioCheck").checked) {
-        preguntas = preguntas.sort(() => Math.random() - 0.5); 
+        preguntas = mezclar(preguntas); 
     }
     if (numLimite > 0 && numLimite < preguntas.length) preguntas = preguntas.slice(0, numLimite);
     actual = 0;
@@ -172,7 +224,8 @@ function prepararYArrancarExamen(numLimite, minutos) {
     document.getElementById("controles-test").style.display = "flex";
     document.getElementById("navegador").style.display = "flex";
     dibujarNavegador();
-    tiempoRestante = minutos * 60;
+    tiempoRestante = Math.max(1, Math.min(120, Number(minutos) || 30)) * 60;
+    guardarProgresoActual();
     iniciarCronometro();
     cargarPregunta(0);
 }
@@ -213,7 +266,7 @@ function cargarPregunta(indice) {
     document.getElementById("opciones").innerHTML = p.opciones.map((op, i) => `
         <label id="op${i}" onclick="responder(${i})">
             <input type="radio" name="op" ${respuestasUsuario[actual] === i ? "checked" : ""}>
-            <span>${op}</span>
+            <span>${escaparHTML(op)}</span>
         </label>
     `).join("");
 
@@ -270,7 +323,8 @@ function mostrarExplicacionDePregunta() {
     let div = document.createElement("div");
     div.id = "explicacion-temporal";
     div.innerHTML = `<div style="margin-top:15px; padding:15px; background:rgba(55,66,250,0.1); border-left:5px solid #3742fa; text-align:left; border-radius:8px;">
-        <strong>Explicación:</strong><br>${preguntas[actual].explicacion || "No hay explicación disponible."}
+        <strong>Explicación:</strong><br>${escaparHTML(preguntas[actual].explicacion || "No hay explicación disponible.")}
+        ${ (preguntas[actual].detallesOpciones || []).map((detalle,i)=>detalle ? `<p><strong>${String.fromCharCode(65+i)}.</strong> ${escaparHTML(detalle)}</p>` : "").join("") }
     </div>`;
     document.getElementById("contenedor-pregunta").appendChild(div);
 }
@@ -280,7 +334,9 @@ function finalizarManual() { if (confirm("¿Entregar examen?")) finalizar(); }
 // ================= 🏁 FINALIZAR =================
 async function finalizar() {
     clearInterval(temporizador);
-    localStorage.removeItem("test_en_curso");
+    clearTimeout(timeoutSalto);
+    if (!preguntas.length || !localStorage.getItem(SESION_2027)) return;
+    localStorage.removeItem(SESION_2027);
     document.getElementById("controles-test").style.display = "none";
     document.getElementById("navegador").style.display = "none";
     let aciertos = 0, fallos = 0, blancos = 0;
@@ -293,12 +349,13 @@ async function finalizar() {
     });
     
     // PERSISTENCIA DE FALLOS (Con DNI Bloque-Tema)
-    const viejosFallos = JSON.parse(localStorage.getItem("fallos_pendientes") || "[]");
+    const viejosFallos = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]");
     const totalFallos = [...viejosFallos, ...actualesFalladas].filter((v,i,a)=>a.findIndex(t=>(t.pregunta===v.pregunta))===i);
-    localStorage.setItem("fallos_pendientes", JSON.stringify(totalFallos));
+    localStorage.setItem(FALLOS_2027, JSON.stringify(totalFallos));
     actualizarBotonFallos();
 
-    let nota = Math.max(0, aciertos - (fallos * penalizacionPorError)).toFixed(2);
+    const resultado = puntuacion(aciertos, fallos, preguntas.length);
+    let nota = resultado.normalizada.toFixed(2);
     
     // STATS INSTANTÁNEAS: Metemos la nota en memoria local para verla YA
     const registroLocal = [
@@ -310,10 +367,12 @@ async function finalizar() {
         `✅${aciertos} ❌${fallos} ⚪${blancos}`
     ];
     historialGlobal.push(registroLocal);
+    localStorage.setItem(HISTORIAL_2027, JSON.stringify(historialGlobal));
 
     document.getElementById("contenedor-pregunta").innerHTML = `
         <div style="text-align:center; padding: 20px;">
-            <h2 style="font-size: 3rem; color: ${nota >= 5 ? '#2ed573' : '#ff4757'};">${nota}</h2>
+            <h2 style="font-size: 3rem; color: ${nota >= 5 ? '#2ed573' : '#ff4757'};">${nota} / 10</h2>
+            <p>Puntuación directa: ${resultado.directa.toFixed(2)} / ${preguntas.length} (−1/3 por error). Nota de entrenamiento, no calificación oficial.</p>
             <p>✅:${aciertos} | ❌:${fallos} | ⚪:${blancos}</p>
             ${actualesFalladas.length > 0 ? `<button onclick="iniciarRepasoInmediato()" style="background:#ff9f43; color:#2f3542; padding:15px; width:100%; margin-top:20px; font-weight:bold; border-radius:8px; border:none; cursor:pointer;">🔄 REPETIR ESTOS FALLOS AHORA</button>` : ''}
             <button onclick="location.reload()" style="background:#a4b0be; color:white; padding:10px; width:100%; margin-top:10px; border-radius:8px; border:none; cursor:pointer;">Volver al Inicio</button>
@@ -328,21 +387,15 @@ async function finalizar() {
 
     mostrarRepasoDeExamen();
 
-    try { 
-        await fetch(URL_NUBE, { method: "POST", mode: 'no-cors', body: JSON.stringify({
-            fecha: registroLocal[0], bloque: registroLocal[2], tema: registroLocal[3], nota: registroLocal[4], detalles: registroLocal[5]
-        }) }); 
-    } catch (e) { console.error("Error al enviar nota:", e); }
-    
-    cargarHistorialNube();
+    actualizarMiniTabla();
 }
 
 // ================= 🗑️ LIMPIEZA DE FALLOS =================
 function limpiarFallosPorTema(tema) {
     if (confirm(`¿Quieres borrar todos los fallos del tema ${tema}?`)) {
-        let guardados = JSON.parse(localStorage.getItem("fallos_pendientes") || "[]");
+        let guardados = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]");
         let filtrados = guardados.filter(p => p.temaNombre !== tema);
-        localStorage.setItem("fallos_pendientes", JSON.stringify(filtrados));
+        localStorage.setItem(FALLOS_2027, JSON.stringify(filtrados));
         actualizarBotonFallos();
         renderizarDashboard();
     }
@@ -350,7 +403,7 @@ function limpiarFallosPorTema(tema) {
 
 function limpiarTodosLosFallos() {
     if (confirm("¿Estás seguro de que quieres borrar TODOS los fallos guardados?")) {
-        localStorage.removeItem("fallos_pendientes");
+        localStorage.removeItem(FALLOS_2027);
         actualizarBotonFallos();
         renderizarDashboard();
     }
@@ -358,7 +411,7 @@ function limpiarTodosLosFallos() {
 
 function actualizarBotonFallos() {
     const btn = document.getElementById("btn-rescatar-fallos");
-    const guardados = JSON.parse(localStorage.getItem("fallos_pendientes") || "[]");
+    const guardados = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]");
     if (btn) {
         btn.style.display = guardados.length > 0 ? "block" : "none";
         btn.innerText = `🚀 REPASAR ${guardados.length} FALLOS`;
@@ -372,7 +425,7 @@ function mostrarRepasoDeExamen() {
         let miRes = respuestasUsuario[i]; let corr = p.correcta;
         let colorB = miRes === null ? "#a4b0be" : (miRes === corr ? "#2ed573" : "#ff4757");
         return `<div style="border-left: 5px solid ${colorB}; background:var(--panel-bg); padding:15px; margin-bottom:10px; border-radius:8px; text-align:left;">
-            <strong>${i+1}. ${p.pregunta}</strong><br><small>Tú: ${miRes !== null ? p.opciones[miRes] : "Blanco"} | Correcta: ${p.opciones[corr]}</small>
+            <strong>${i+1}. ${escaparHTML(p.pregunta)}</strong><br><small>Tú: ${miRes !== null ? escaparHTML(p.opciones[miRes]) : "Blanco"} | Correcta: ${escaparHTML(p.opciones[corr])}</small><p>${escaparHTML(p.explicacion || "")}</p>
         </div>`;
     }).join("");
 }
@@ -381,7 +434,7 @@ function mostrarRepasoDeExamen() {
 async function cargarHistorialNube() {
     const tablaDiv = document.getElementById("tabla-historial"); if (!tablaDiv) return; 
     try {
-        let res = await fetch(URL_NUBE); historialGlobal = await res.json(); 
+        historialGlobal = JSON.parse(localStorage.getItem(HISTORIAL_2027) || "[]"); 
         actualizarMiniTabla();
     } catch (e) {}
 }
@@ -450,7 +503,7 @@ function actualizarFiltrosDashboard() {
 function renderizarDashboard() {
     const divFallos = document.getElementById("dashboard-lista-fallos");
     const divStats = document.getElementById("dashboard-lista-stats");
-    const guardados = JSON.parse(localStorage.getItem("fallos_pendientes") || "[]");
+    const guardados = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]");
     const fB = document.getElementById("filtro-bloque").value;
     const fT = document.getElementById("filtro-tema").value;
 
@@ -525,12 +578,16 @@ function bloquearPreguntaActual() {
         respuestasUsuario.splice(actual, 1);
         
         if (preguntas.length === 0) {
+            clearInterval(temporizador);
+            clearTimeout(timeoutSalto);
+            localStorage.removeItem(SESION_2027);
             alert("Has vaciado el test.");
             location.reload();
         } else {
             if (actual >= preguntas.length) actual = preguntas.length - 1;
             dibujarNavegador();
             cargarPregunta(actual);
+            guardarProgresoActual();
         }
     }
 }
@@ -546,7 +603,7 @@ function mostrarCementerio() {
     } else {
         html += lista.map((p, i) => `
             <div style="background:var(--panel-bg); padding:10px; margin-bottom:5px; border-radius:5px; display:flex; justify-content:space-between; align-items:center; font-size:0.8rem; text-align:left;">
-                <span style="flex:1; margin-right:10px;">${p}</span>
+                <span style="flex:1; margin-right:10px;">${escaparHTML(p)}</span>
                 <button onclick="resucitarPregunta(${i})" style="background:#2ed573; border:none; color:white; padding:5px; border-radius:3px; cursor:pointer;">Resucitar</button>
             </div>
         `).join("");
