@@ -4,20 +4,21 @@ const penalizacionPorError = 1 / 3;
 const HISTORIAL_2027 = "tai_2027_historial_v1";
 const SESION_2027 = "tai_2027_test_en_curso";
 const FALLOS_2027 = "tai_2027_fallos";
+const BLOQUEADAS_2027 = "tai_2027_bloqueadas";
 function normalizarPregunta(q, tema) {
   if (!q || typeof q !== "object") return null;
   const enunciado = q.pregunta ?? q.repregunta;
   let opciones = q.opciones ?? q.options;
   if (opciones && !Array.isArray(opciones) && typeof opciones === "object") {
     const claves = Object.keys(opciones).sort();
-    if (claves.length !== 4 || claves.join("") !== "ABCD") return null;
+    if (claves.length < 2 || claves.length > 8 || claves.join("") !== Array.from({length:claves.length},(_,i)=>String.fromCharCode(65+i)).join("")) return null;
     opciones = claves.map(k => opciones[k]);
   }
   let correcta = q.correcta ?? q.respuesta_correcta;
-  if (typeof correcta === "string" && /^[A-D]$/i.test(correcta.trim())) correcta = correcta.trim().toUpperCase().charCodeAt(0)-65;
-  if (typeof enunciado !== "string" || !enunciado.trim() || !Array.isArray(opciones) || opciones.length !== 4 || opciones.some(o=>typeof o!=="string"||!o.trim()) || !Number.isInteger(correcta) || correcta<0 || correcta>=opciones.length) return null;
+  if (typeof correcta === "string" && /^[A-H]$/i.test(correcta.trim())) correcta = correcta.trim().toUpperCase().charCodeAt(0)-65;
+  if (typeof enunciado !== "string" || !enunciado.trim() || !Array.isArray(opciones) || (opciones.length < 2 || opciones.length > 8) || opciones.some(o=>typeof o!=="string"||!o.trim()) || !Number.isInteger(correcta) || correcta<0 || correcta>=opciones.length) return null;
   const analisis = q.analisis_opciones ?? (q.explicacion && typeof q.explicacion==="object" ? q.explicacion : {});
-  const detalles = Array.from({length:4},(_,i)=>{
+  const detalles = Array.from({length:opciones.length},(_,i)=>{
     const letra=String.fromCharCode(65+i);
     const clave=Object.keys(analisis).find(k=>k.trim().replace(/[.)]$/,"").toUpperCase()===letra);
     const valor=clave===undefined?null:analisis[clave];
@@ -177,7 +178,7 @@ async function iniciar() {
         }
 
         // --- 🛡️ FILTRO DE PREGUNTAS BLOQUEADAS ---
-        const bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+        const bloqueadas = JSON.parse(localStorage.getItem(BLOQUEADAS_2027) || "[]");
         const disponibles = nuevas.filter(p => !bloqueadas.includes(p.pregunta));
         if (!disponibles.length) return alert("No hay preguntas válidas disponibles en la selección.");
         if (omitidas || sinMaterial.length) alert(`Registros incompatibles omitidos: ${omitidas}. Temas sin material: ${sinMaterial.join(", ") || "ninguno"}. Los originales se conservan.`);
@@ -192,9 +193,9 @@ async function iniciar() {
 }
 
 function iniciarTestFallos(temaFiltrado = null) {
-    const bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+    const bloqueadas = JSON.parse(localStorage.getItem(BLOQUEADAS_2027) || "[]");
     const guardados = JSON.parse(localStorage.getItem(FALLOS_2027) || "[]").map(p=>normalizarPregunta(p)).filter(p=>p && !bloqueadas.includes(p.pregunta));
-    if (guardados.length === 0) return alert("No hay fallos guardados.");
+    if (guardados.length === 0 || (temaFiltrado && !guardados.some(p=>p.temaNombre===temaFiltrado))) return alert("No hay fallos guardados para esta selección.");
     volverAlTest();
     document.getElementById("zona-repaso").style.display = "none";
     clearInterval(temporizador);
@@ -258,6 +259,7 @@ function cargarPregunta(indice) {
     // Añadimos el botón de papelera al lado del contador
     document.getElementById("contador").innerHTML = `
         Pregunta ${actual + 1} / ${preguntas.length} 
+        ${p.opciones.length!==4 ? `<small> · Formato antiguo (${p.opciones.length} opciones)</small>` : ""}
         <span onclick="bloquearPreguntaActual()" style="margin-left:15px; cursor:pointer; opacity:0.6;" title="Marcar como repetida/eliminar">🗑️</span>
     `;
 
@@ -567,10 +569,10 @@ function bloquearPreguntaActual() {
     if (!p) return;
 
     if (confirm("¿Enviar esta pregunta al cementerio? No volverá a salir en ningún test por estar repetida o mal.")) {
-        let bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+        let bloqueadas = JSON.parse(localStorage.getItem(BLOQUEADAS_2027) || "[]");
         if (!bloqueadas.includes(p.pregunta)) {
             bloqueadas.push(p.pregunta);
-            localStorage.setItem("preguntas_bloqueadas", JSON.stringify(bloqueadas));
+            localStorage.setItem(BLOQUEADAS_2027, JSON.stringify(bloqueadas));
         }
         
         // La eliminamos del test que estamos haciendo ahora mismo
@@ -594,7 +596,7 @@ function bloquearPreguntaActual() {
 
 // Lógica para verlas en el Dashboard (opcional)
 function mostrarCementerio() {
-    const lista = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+    const lista = JSON.parse(localStorage.getItem(BLOQUEADAS_2027) || "[]");
     const div = document.getElementById("dashboard-contenido");
     
     let html = `<h3>🪦 Preguntas deshabilitadas (${lista.length})</h3>`;
@@ -607,15 +609,15 @@ function mostrarCementerio() {
                 <button onclick="resucitarPregunta(${i})" style="background:#2ed573; border:none; color:white; padding:5px; border-radius:3px; cursor:pointer;">Resucitar</button>
             </div>
         `).join("");
-        html += `<button onclick="localStorage.removeItem('preguntas_bloqueadas'); mostrarDashboard();" style="width:100%; margin-top:20px; padding:10px; background:#ff4757; color:white; border:none; border-radius:8px;">VACIAR CEMENTERIO</button>`;
+        html += `<button onclick="localStorage.removeItem(BLOQUEADAS_2027); mostrarDashboard();" style="width:100%; margin-top:20px; padding:10px; background:#ff4757; color:white; border:none; border-radius:8px;">VACIAR CEMENTERIO</button>`;
     }
     html += `<button onclick="mostrarDashboard()" style="width:100%; margin-top:10px; padding:10px; background:#a4b0be; color:white; border:none; border-radius:8px;">Volver</button>`;
     div.innerHTML = html;
 }
 
 function resucitarPregunta(index) {
-    let bloqueadas = JSON.parse(localStorage.getItem("preguntas_bloqueadas") || "[]");
+    let bloqueadas = JSON.parse(localStorage.getItem(BLOQUEADAS_2027) || "[]");
     bloqueadas.splice(index, 1);
-    localStorage.setItem("preguntas_bloqueadas", JSON.stringify(bloqueadas));
+    localStorage.setItem(BLOQUEADAS_2027, JSON.stringify(bloqueadas));
     mostrarCementerio();
 }
